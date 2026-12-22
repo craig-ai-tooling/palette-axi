@@ -157,6 +157,15 @@ class TestProfileCreate(Harness):
         self.assertEqual(self.writes()[1]["body"], {"variables": self.body["spec"]["variables"]})
         self.assertIn("changed[1]", out)
 
+    def test_exported_masked_default_is_refused(self):
+        self.body["spec"]["variables"][0].update(defaultValue="********", isSensitive=True)
+        with open(self.file, "w") as f:
+            json.dump(self.body, f)
+        code, _, err = self.run_cli("profile", "create", "--file", self.file, "--project", "p")
+        self.assertEqual(code, cli.E_REFUSED)
+        self.assertIn("v", err)
+        self.assertEqual(self.writes(), [])
+
     def test_dry_run_sends_nothing_and_prints_the_plan(self):
         code, out, _ = self.run_cli("profile", "create", "--file", self.file, "--project", "p", "--dry-run")
         self.assertEqual(code, 0)
@@ -307,7 +316,7 @@ class TestProfileSwap(Harness):
         self.routes[("GET", f"/v1/spectroclusters/{CL}/variables")] = [
             {"profileUid": PR1, "variables": [
                 {"name": "range", "value": "10.1.1.80-89", "isSensitive": False},
-                {"name": "pw", "value": "********", "isSensitive": sensitive}]}]
+                {"name": "pw", "value": "********" if sensitive else "plain", "isSensitive": sensitive}]}]
 
     def test_carries_variables_and_keeps_other_profiles(self):
         self.vars()
@@ -333,6 +342,119 @@ class TestProfileSwap(Harness):
         code, _, _ = self.run_cli("cluster", "profiles", "swap", CL, "--from", PR1, "--to", PR2,
                                   "--var", "pw=real", "--project", "p")
         self.assertEqual(code, 0)
+
+    def test_masked_value_without_the_sensitive_flag_refuses(self):
+        self.vars(sensitive=True)
+        self.routes[("GET", f"/v1/spectroclusters/{CL}/variables")][0]["variables"][1]["isSensitive"] = False
+        code, _, err = self.run_cli("cluster", "profiles", "swap", CL, "--from", PR1, "--to", PR2,
+                                    "--project", "p")
+        self.assertEqual(code, cli.E_REFUSED)
+        self.assertIn("pw", err)
+        self.assertEqual(self.writes(), [])
+
+    def test_sensitive_value_from_env_is_sent_and_hidden_in_dry_run(self):
+        self.vars(sensitive=True)
+        os.environ["PAXI_TEST_PW"] = "real-value-1"
+        self.addCleanup(os.environ.pop, "PAXI_TEST_PW")
+        argv = ["cluster", "profiles", "swap", CL, "--from", PR1, "--to", PR2,
+                "--var-env", "pw=PAXI_TEST_PW", "--project", "p"]
+        code, out, err = self.run_cli(*argv, "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.writes(), [])
+        self.assertNotIn("real-value-1", out)
+        self.assertIn("10.1.1.80-89", out, "a plain value stays readable in the plan")
+        code, _, err = self.run_cli(*argv)
+        self.assertEqual(code, 0, err)
+        got = {v["name"]: v["value"] for v in self.writes()[0]["body"]["profiles"][0]["variables"]}
+        self.assertEqual(got["pw"], "real-value-1")
+
+    def test_dry_run_hides_a_sensitive_value_whose_name_says_nothing(self):
+        self.vars(sensitive=True)
+        self.routes[("GET", f"/v1/spectroclusters/{CL}/variables")][0]["variables"][1]["name"] = "license"
+        code, out, err = self.run_cli("cluster", "profiles", "swap", CL, "--from", PR1, "--to", PR2,
+                                      "--var", "license=real-value-2", "--project", "p", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("real-value-2", out)
+
+    def test_bad_overrides_refused(self):
+        self.vars(sensitive=True)
+        os.environ["PAXI_TEST_PW"] = "x"
+        self.addCleanup(os.environ.pop, "PAXI_TEST_PW")
+        for extra, want in ((["--var-env", "pw=PAXI_TEST_UNSET"], cli.E_USAGE),
+                            (["--var-env", "pw=PAXI_TEST_PW", "--var", "pw=y"], cli.E_USAGE),
+                            (["--var", "pw=********"], cli.E_REFUSED)):
+            with self.subTest(extra=extra):
+                code, _, _ = self.run_cli("cluster", "profiles", "swap", CL, "--from", PR1, "--to", PR2,
+                                          "--project", "p", *extra)
+                self.assertEqual(code, want)
+                self.assertEqual(self.writes(), [])
+
+
+class TestProfileVariablesSet(Harness):
+    def setUp(self):
+        super().setUp()
+        self.routes[("GET", f"/v1/clusterprofiles/{PR1}")] = {
+            "metadata": {"name": "p", "uid": PR1, **ann()}, "spec": {"version": "1.0.0"}, "status": {}}
+        self.routes[("GET", f"/v1/clusterprofiles/{PR1}/variables")] = {"variables": [
+            {"name": "range", "defaultValue": "old"},
+            {"name": "adminPassword", "defaultValue": "********", "isSensitive": True}]}
+        self.routes[("PUT", f"/v1/clusterprofiles/{PR1}/variables")] = {}
+
+    def test_refuses_to_send_back_a_masked_default(self):
+        code, _, err = self.run_cli("profile", "variables", "set", PR1, "--set", "range=new", "--project", "p")
+        self.assertEqual(code, cli.E_REFUSED)
+        self.assertIn("adminPassword", err)
+        self.assertEqual(self.writes(), [])
+
+    def test_proceeds_once_the_sensitive_default_is_given(self):
+        argv = ["profile", "variables", "set", PR1, "--set", "range=new", "--set", "adminPassword=real-3",
+                "--project", "p"]
+        code, out, err = self.run_cli(*argv, "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("real-3", out)
+        code, _, err = self.run_cli(*argv)
+        self.assertEqual(code, 0, err)
+        got = {v["name"]: v["defaultValue"] for v in self.writes()[0]["body"]["variables"]}
+        self.assertEqual(got, {"range": "new", "adminPassword": "real-3"})
+
+
+class TestDeletesNeedTheFullName(Harness):
+    """`cluster delete web --yes` with no cluster called web used to delete web-prod,
+    the only name containing it."""
+
+    def setUp(self):
+        super().setUp()
+        self.names = ["web-prod"]
+        self.routes[("POST", "/v1/dashboard/spectroclusters/search")] = lambda _: {
+            "items": [{"metadata": {"name": n, "uid": f"{CL[:-1]}{i}"}} for i, n in enumerate(self.names)]}
+        self.routes[("GET", f"/v1/spectroclusters/{CL[:-1]}0")] = {
+            "metadata": {"name": "web-prod", "uid": f"{CL[:-1]}0", **ann()}, "status": {"state": "Running"}}
+        self.routes[("DELETE", f"/v1/spectroclusters/{CL[:-1]}0")] = {}
+        self.routes[("POST", "/v1/dashboard/clusterprofiles")] = {
+            "items": [{"metadata": {"name": "infra-prod", "uid": PR1},
+                       "specSummary": {"versions": [{"uid": PR1, "version": "1.0.0"}]}}]}
+
+    def test_cluster_substring_refused_full_name_works(self):
+        code, _, err = self.run_cli("cluster", "delete", "web", "--project", "p", "--yes")
+        self.assertEqual(code, cli.E_NOTFOUND)
+        self.assertIn("web-prod", err)
+        self.assertEqual(self.writes(), [])
+        code, _, err = self.run_cli("cluster", "delete", "Web-Prod", "--project", "p", "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([c["method"] for c in self.writes()], ["DELETE"])
+
+    def test_two_clusters_of_one_name_need_the_uid(self):
+        self.names = ["web-prod", "web-prod"]
+        code, _, err = self.run_cli("cluster", "delete", "web-prod", "--project", "p", "--yes")
+        self.assertEqual(code, cli.E_USAGE)
+        self.assertIn("uid", err)
+        self.assertEqual(self.writes(), [])
+
+    def test_profile_substring_refused(self):
+        code, _, err = self.run_cli("profile", "delete", "infra", "--project", "p", "--yes")
+        self.assertEqual(code, cli.E_NOTFOUND)
+        self.assertIn("infra-prod", err)
+        self.assertEqual(self.writes(), [])
 
 
 class TestKubeconfig(Harness):

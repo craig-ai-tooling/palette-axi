@@ -183,8 +183,8 @@ palette-axi profile variables set <ref> --project P (--file vars.json | --set na
 palette-axi profile publish <ref> [--version X] --project P
 palette-axi profile delete <ref> [--version X] --project P --yes
 palette-axi cluster create edge-native|maas|virtual --file body.json --project P
-palette-axi cluster profiles attach <cluster> --profile <ref> [--version X] [--var n=v ...] --project P
-palette-axi cluster profiles swap <cluster> --from <uid> --to <ref> [--to-version X] [--var n=v ...] --project P
+palette-axi cluster profiles attach <cluster> --profile <ref> [--version X] [--var n=v ...] [--var-env n=ENV ...] --project P
+palette-axi cluster profiles swap <cluster> --from <uid> --to <ref> [--to-version X] [--var n=v ...] [--var-env n=ENV ...] --project P
 palette-axi cluster rbac set <cluster> --file rbacs.json --project P
 palette-axi cluster delete <cluster> --project P --yes [--force]
 palette-axi cloudaccount create maas --project P --name N --endpoint URL --api-key-env VAR [--pcg <ref>]
@@ -201,14 +201,15 @@ Safety rules, enforced in code and covered by `tests/test_write_verbs.py`:
 | Rule | How |
 |---|---|
 | Project is explicit | Every write needs `--project <name|uid>` on the command line. `$PALETTE_PROJECT` is **not** honored for writes, so a stale env var can't pick where a create or delete lands. Edge host tokens are the one tenant-scoped write (the API rejects a `ProjectUid` header there). |
-| `--dry-run` | Runs the reads needed to build the request, then prints every write it would send (method, path with query, ProjectUid, JSON body) and sends none. Secret-shaped keys (`apiKey`, `password`, `token`, ...) print as `********`. |
+| `--dry-run` | Runs the reads needed to build the request, then prints every write it would send (method, path with query, ProjectUid, JSON body) and sends none. Secret-shaped keys (`apiKey`, `password`, `token`, ...) and the values of sensitive variables print as `********`. |
 | Never outside the project | Before any edit or delete, the target's `metadata.annotations` must say `scope=project` and `projectUid=<--project>`; otherwise exit 4. Tenant-scoped objects are visible from a project and are never changed from one. |
-| Deletes need `--yes` | Without it, exit 4 naming exactly what would be deleted. `profile delete` also refuses a version any cluster uses. |
+| Deletes need `--yes` and the full name | A delete takes a uid or the whole name; a substring, which the read verbs accept, exits 3 or 2 and names what it was close to. Without `--yes`, exit 4 naming exactly what would be deleted. `profile delete` also refuses a version any cluster uses. |
 | `cluster delete --force` | Only when the cluster is already `Deleting`: Palette refuses `forceDelete=true` otherwise (and for ~15 min after an aborted delete). |
 | Profiles get new versions | `profile version` clones server-side; the source version is never edited. `profile variables set` refuses an in-use version (Palette would answer `VariableUpdateFailure`) and points at `profile version`. |
-| Swaps keep variables | `cluster profiles swap` reads current values from `GET /v1/spectroclusters/{uid}/variables` and re-supplies them for the new uid, plus `--var` overrides, and keeps every other attached profile. Masked sensitive values can't be carried: it refuses unless each is given with `--var` or `--allow-sensitive-reset` is passed. |
+| Swaps keep variables | `cluster profiles swap` reads current values from `GET /v1/spectroclusters/{uid}/variables` and re-supplies them for the new uid, plus `--var` overrides, and keeps every other attached profile. Masked sensitive values can't be carried: it refuses unless each is given with `--var-env name=ENVVAR` (or `--var`) or `--allow-sensitive-reset` is passed. |
+| Asterisks are never written back | `profile create` and `profile variables set` refuse a variable whose default is the `********` Palette shows for a sensitive value. |
 | Known silent failures refused | `cluster create edge-native` refuses `cloudConfig.vip` (dropped silently by the API; use `controlPlaneEndpoint {host, type: VIP}`). |
-| Credentials never on argv or stdout | MAAS API key comes from `--api-key-env`/`--api-key-file`. Kubeconfigs and edge host tokens go to mode-600 files unless `--stdout`. `cloudaccount` masks every secret-shaped field, `--json` included. |
+| Credentials never on argv or stdout | MAAS API key comes from `--api-key-env`/`--api-key-file`, a sensitive variable from `--var-env`. Kubeconfigs and edge host tokens go to mode-600 files unless `--stdout`. `cloudaccount` masks every secret-shaped field, `--json` included. |
 
 ## Verbs and the evidence behind each
 

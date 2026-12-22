@@ -1163,7 +1163,7 @@ class TestListClustersPastFiveHundred(unittest.TestCase):
 
 class TestApiReadTimeout(unittest.TestCase):
     """A read timeout mid-body raises a bare TimeoutError, not URLError. Seen
-    live 9/21/26 on the loves tenant: it escaped as a raw traceback."""
+    live 9/21/26: it escaped as a raw traceback."""
 
     def test_read_timeout_dies_cleanly_with_err_exit(self):
         class SlowResp:
@@ -1273,7 +1273,7 @@ class TestOpRateLimit(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
             with self.assertRaises(SystemExit) as ctx:
-                palette_axi._op_item_id_for_tenant("loves")
+                palette_axi._op_item_id_for_tenant("acme")
         self.assertEqual(ctx.exception.code, palette_axi.E_ERR, "exit code must not change")
         err = buf.getvalue()
         self.assertIn("rate-limited", err)
@@ -1294,7 +1294,7 @@ class TestOpRateLimit(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
             with self.assertRaises(SystemExit):
-                palette_axi._op_item_id_for_tenant("loves")
+                palette_axi._op_item_id_for_tenant("acme")
         self.assertNotIn("rate-limited", buf.getvalue())
 
 
