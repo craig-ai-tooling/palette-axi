@@ -387,7 +387,7 @@ def _http(method, path, api_key, project=None, params=None, json_body=None, time
             die(f"network error calling {path}: {e.reason}")
         except TimeoutError:
             # A read timeout mid-body is a bare TimeoutError, not a URLError.
-            # Seen live 9/21/26 on GET /v1/dashboard/projects (loves tenant): it
+            # Seen live 9/21/26 on GET /v1/dashboard/projects: it
             # escaped as a raw traceback instead of an error line and exit code.
             die(f"timeout after {timeout}s reading {method} {path} — Palette was slow; retry")
 
@@ -695,18 +695,21 @@ def list_profiles(key, proj):
     return out
 
 
-def resolve_profile(ref, key, proj, version=None, strict=False):
+def resolve_profile(ref, key, proj, version=None, strict=False, exact_name=False):
     """uid -> that uid (no list call). name -> exact (case-insensitive) or unique
     substring NAME, then its versions. A name carries one row per version, so
     `strict` (every write verb) refuses to pick one when there are several and
     no --version was given; the read verb takes the newest, matching what the
-    old per-version list resolved to in practice. Returns (uid, name, version)."""
+    old per-version list resolved to in practice. exact_name (deletes) refuses a
+    substring match. Returns (uid, name, version)."""
     if UID_RE.match(ref):
         return ref, None, None
     items = list_profiles(key, proj)
     names = {}
     for i in items:
         names.setdefault(i["metadata"]["name"], []).append(i)
+    if exact_name:
+        require_exact(ref, list(names), "profile")
     exact = [n for n in names if (n or "").lower() == ref.lower()]
     cands = exact or [n for n in names if ref.lower() in (n or "").lower()]
     if not cands:
@@ -1374,17 +1377,53 @@ def cmd_pack_values(a):
 #     never deleted from one.
 #   * A profile change is a NEW version by default (`profile version`), never an
 #     in-place edit of a version a cluster is running.
-#   * Secrets in a printed body (apiKey, password, token, ...) render as ********.
+#   * A delete takes the full name or a uid, never a substring.
+#   * Secrets in a printed body (apiKey, password, token, sensitive variables, ...)
+#     render as ********.
 SECRET_KEY_RE = re.compile(r"(apikey|api_key|password|secret|token|credential|privatekey|private_key)", re.I)
 
 
-def redact(obj):
+# A Palette variable is {"name": "adminPassword", "value": ...}: the secret sits under
+# "value"/"defaultValue", so the key alone never gives it away. Broader than
+# SECRET_KEY_RE on purpose -- over-masking a dry-run line costs nothing.
+SECRET_NAME_RE = re.compile(r"(pass|pwd|secret|token|cred|key|auth|cert)", re.I)
+MASK = "********"
+
+
+def is_mask(v):
+    """Palette hands a sensitive value back as a run of asterisks. Sending that run
+    back stores it as the value, which replaces a working password with asterisks."""
+    return isinstance(v, str) and len(v) >= 3 and set(v) == {"*"}
+
+
+def redact(obj, secret_names=()):
+    """Mask secrets for printing. secret_names: variable names known to be sensitive
+    even though neither the name nor an isSensitive flag in obj says so."""
     if isinstance(obj, dict):
-        return {k: ("********" if SECRET_KEY_RE.search(k) and isinstance(v, str) and v else redact(v))
-                for k, v in obj.items()}
+        name = obj.get("name")
+        hidden = obj.get("isSensitive") is True or (isinstance(name, str) and (
+            name in secret_names or bool(SECRET_NAME_RE.search(name))))
+        out = {}
+        for k, v in obj.items():
+            if SECRET_KEY_RE.search(k) and isinstance(v, str) and v:
+                out[k] = MASK
+            elif hidden and k in ("value", "defaultValue") and v not in (None, ""):
+                out[k] = MASK
+            else:
+                out[k] = redact(v, secret_names)
+        return out
     if isinstance(obj, list):
-        return [redact(x) for x in obj]
+        return [redact(x, secret_names) for x in obj]
     return obj
+
+
+def refuse_masked_variables(variables, how):
+    """A PUT/POST of variables stores exactly what it is given. Refuse one that still
+    carries the asterisks Palette showed in place of a sensitive default."""
+    bad = sorted(str((v or {}).get("name")) for v in variables if is_mask((v or {}).get("defaultValue")))
+    if bad:
+        die(f"refusing: variable(s) {', '.join(bad)} carry a masked default (********), and sending it would "
+            f"replace the real value with asterisks. {how}", E_REFUSED)
 
 
 def write_project(a, key):
@@ -1423,7 +1462,24 @@ def parse_kv(pairs, flag="--var"):
     return out
 
 
-def emit_plan(steps, proj):
+def variable_overrides(a):
+    """--var name=value plus --var-env name=ENVVAR. The second keeps a sensitive value
+    off argv, where shell history, `ps` and an agent's transcript would keep it."""
+    out = parse_kv(a.var)
+    for name, env in parse_kv(a.var_env, "--var-env").items():
+        if name in out:
+            die(f"variable '{name}' is given by both --var and --var-env", E_USAGE)
+        val = os.environ.get(env)
+        if not val:
+            die(f"--var-env {name}={env}: ${env} is unset or empty", E_USAGE)
+        out[name] = val
+    masked = sorted(n for n, v in out.items() if is_mask(v))
+    if masked:
+        die(f"refusing: {', '.join(masked)} would be set to asterisks -- give the real value", E_REFUSED)
+    return out
+
+
+def emit_plan(steps, proj, secret_names=()):
     """steps: [(method, path, params, body)] -- printed, never sent."""
     rows = []
     for method, path, params, _ in steps:
@@ -1433,7 +1489,7 @@ def emit_plan(steps, proj):
     for i, (method, path, _, body) in enumerate(steps):
         if body is not None:
             print(f"body[{i}] {method} {path}:")
-            print(json.dumps(redact(body), indent=2))
+            print(json.dumps(redact(body, secret_names), indent=2))
 
 
 def emit_changed(rows, *hints):
@@ -1462,11 +1518,28 @@ def write_file_600(path, data):
     return os.path.abspath(path)
 
 
-def _resolve_cluster(ref, key, proj):
+def require_exact(ref, names, kind):
+    """A delete takes a uid or the full name. The reads accept a unique substring, but
+    with `--yes` on the command line a typo or a name that is already gone would then
+    delete whatever else happens to contain it."""
+    exact = [n for n in names if (n or "").lower() == ref.lower()]
+    if len(exact) == 1:
+        return
+    if exact:
+        die(f"{len(exact)} {kind}s are named '{ref}' -- pass the uid", E_USAGE)
+    near = sorted({n for n in names if ref.lower() in (n or "").lower()})
+    die(f"no {kind} named exactly '{ref}'" + (f" (contains it: {', '.join(near)})" if near else "")
+        + " -- a delete needs the full name or the uid", E_NOTFOUND)
+
+
+def _resolve_cluster(ref, key, proj, exact=False):
     if UID_RE.match(ref):
         c = api("GET", f"/v1/spectroclusters/{ref}", key, proj)
         return ref, dget(c, "metadata").get("name"), c
-    hit = resolve_by_name(ref, list_clusters(key, proj), "cluster")
+    items = list_clusters(key, proj)
+    if exact:
+        require_exact(ref, [dget(i, "metadata").get("name") for i in items], "cluster")
+    hit = resolve_by_name(ref, items, "cluster")
     uid = hit["metadata"]["uid"]
     return uid, hit["metadata"]["name"], api("GET", f"/v1/spectroclusters/{uid}", key, proj)
 
@@ -1493,6 +1566,7 @@ def cmd_profile_create(a):
     if not dget(body, "spec").get("version"):
         die(f"{a.file}: spec.version is required (e.g. 1.0.0)", E_USAGE)
     variables = _profile_vars_from_body(body)
+    refuse_masked_variables(variables, f"Put the real default in {a.file} (a profile export masks it).")
     steps = [("POST", "/v1/clusterprofiles", None, body)]
     if variables:
         steps.append(("PUT", "/v1/clusterprofiles/<new-uid>/variables", None, {"variables": variables}))
@@ -1596,6 +1670,7 @@ def cmd_profile_variables_set(a):
         for v in variables:
             if v.get("name") in sets:
                 v["defaultValue"] = sets[v["name"]]
+    refuse_masked_variables(variables, "Give each one with --set name=default, or the real default in --file.")
     body = {"variables": variables}
     if a.dry_run:
         return emit_plan([("PUT", f"/v1/clusterprofiles/{uid}/variables", None, body)], proj)
@@ -1621,7 +1696,7 @@ def cmd_profile_publish(a):
 def cmd_profile_delete(a):
     key = get_api_key(a.tenant)
     proj = write_project(a, key)
-    uid, _, _ = resolve_profile(a.ref, key, proj, version=a.version, strict=True)
+    uid, _, _ = resolve_profile(a.ref, key, proj, version=a.version, strict=True, exact_name=True)
     prof = api("GET", f"/v1/clusterprofiles/{uid}", key, proj)
     label = f"{dget(prof, 'metadata').get('name')} {dget(prof, 'spec').get('version')}"
     assert_in_project(prof, proj, "profile", label)
@@ -1795,10 +1870,11 @@ def cmd_cluster_profiles_attach(a):
     attached = {t.get("uid") for t in dget(c, "spec").get("clusterProfileTemplates") or []}
     if puid in attached:
         die(f"profile {puid} is already attached to {name}", E_USAGE)
-    body = {"profiles": [_profile_entry(puid, parse_kv(a.var))]}
+    body = {"profiles": [_profile_entry(puid, variable_overrides(a))]}
     params = {"resolveNotification": "false"}
     if a.dry_run:
-        return emit_plan([("PATCH", f"/v1/spectroclusters/{uid}/profiles", params, body)], proj)
+        return emit_plan([("PATCH", f"/v1/spectroclusters/{uid}/profiles", params, body)], proj,
+                         set(parse_kv(a.var_env, "--var-env")))
     api("PATCH", f"/v1/spectroclusters/{uid}/profiles", key, proj, params, json_body=body)
     emit_changed([{"action": f"attached profile {puid}", "kind": "cluster", "name": name, "uid": uid,
                    "project": proj}], f"palette-axi cluster {name} --project {proj} --profiles")
@@ -1814,7 +1890,7 @@ def cmd_cluster_profiles_swap(a):
     (tds-cluster incident: MetalLB range/interface reset to placeholders). So the
     current values are read from GET .../variables and re-supplied for the new
     uid, plus --var overrides. Sensitive values come back as ******** and cannot
-    be carried; the swap refuses unless each is given with --var or
+    be carried; the swap refuses unless each is given with --var-env/--var or
     --allow-sensitive-reset is passed."""
     key = get_api_key(a.tenant)
     proj = write_project(a, key)
@@ -1829,20 +1905,24 @@ def cmd_cluster_profiles_swap(a):
     to_uid, _, _ = resolve_profile(a.to_profile, key, proj, version=a.to_version, strict=True)
     if to_uid == from_uid:
         die("--from and --to are the same profile uid", E_USAGE)
-    overrides = parse_kv(a.var)
+    overrides = variable_overrides(a)
     current = next((e for e in _cluster_vars(key, proj, uid) if e.get("profileUid") == from_uid), {})
     carried, masked = {}, []
+    secret_names = set(parse_kv(a.var_env, "--var-env"))
     for v in current.get("variables") or []:
         n = v.get("name")
+        if v.get("isSensitive"):
+            secret_names.add(n)
         if n in overrides:
             continue
-        if v.get("isSensitive"):
+        if v.get("isSensitive") or is_mask(v.get("value")):
             masked.append(n)
         elif v.get("value") not in (None, ""):
             carried[n] = v.get("value")
     if masked and not a.allow_sensitive_reset:
         die(f"refusing: sensitive variable(s) {', '.join(masked)} come back masked and would reset to the new "
-            "version's defaults. Re-supply each with --var name=value, or pass --allow-sensitive-reset.", E_REFUSED)
+            "version's defaults. Re-supply each with --var-env name=ENVVAR (or --var name=value), or pass "
+            "--allow-sensitive-reset.", E_REFUSED)
     new_vars = {**carried, **overrides}
     profiles = []
     for t in attached:
@@ -1850,7 +1930,7 @@ def cmd_cluster_profiles_swap(a):
     body = {"profiles": profiles}
     if a.dry_run:
         emit(f"carried:{len(carried)} overridden:{len(overrides)} sensitiveReset:{len(masked)}")
-        return emit_plan([("PUT", f"/v1/spectroclusters/{uid}/profiles", None, body)], proj)
+        return emit_plan([("PUT", f"/v1/spectroclusters/{uid}/profiles", None, body)], proj, secret_names)
     api("PUT", f"/v1/spectroclusters/{uid}/profiles", key, proj, json_body=body)
     emit_changed([{"action": f"swapped {from_uid} -> {to_uid} ({len(new_vars)} vars re-supplied)", "kind": "cluster",
                    "name": name, "uid": uid, "project": proj}],
@@ -1865,7 +1945,7 @@ def cmd_cluster_delete(a):
     --force refuses unless status.state is Deleting."""
     key = get_api_key(a.tenant)
     proj = write_project(a, key)
-    uid, name, c = _resolve_cluster(a.ref, key, proj)
+    uid, name, c = _resolve_cluster(a.ref, key, proj, exact=True)
     assert_in_project(c, proj, "cluster", name)
     state = dget(c, "status").get("state")
     params = None
@@ -2408,6 +2488,8 @@ def main():
     s.add_argument("--profile", required=True, help="profile name or uid to attach")
     s.add_argument("--version", help="profile version, when the name has several")
     s.add_argument("--var", action="append", help="variable override name=value (repeatable)")
+    s.add_argument("--var-env", action="append",
+                   help="name=ENVVAR -- take the value from $ENVVAR; use this for passwords and keys (repeatable)")
     write_args(s)
     s.set_defaults(fn=cmd_cluster_profiles_attach)
 
@@ -2419,13 +2501,15 @@ def main():
     s.add_argument("--to", dest="to_profile", required=True, help="new profile uid or name")
     s.add_argument("--to-version", help="version of --to, when the name has several")
     s.add_argument("--var", action="append", help="variable value name=value for the new profile (repeatable)")
+    s.add_argument("--var-env", action="append",
+                   help="name=ENVVAR -- take the value from $ENVVAR; use this for passwords and keys (repeatable)")
     s.add_argument("--allow-sensitive-reset", action="store_true",
                    help="proceed even though masked sensitive variables will reset to defaults")
     write_args(s)
     s.set_defaults(fn=cmd_cluster_profiles_swap)
 
     s = sub.add_parser("cluster-delete", help="WRITE: delete a cluster in --project (also: cluster delete <ref>)")
-    s.add_argument("ref", help="cluster name or uid")
+    s.add_argument("ref", help="full cluster name or uid (no substring match)")
     proj_arg(s, write=True)
     s.add_argument("--force", action="store_true", help="forceDelete=true; only accepted once the cluster is Deleting")
     write_args(s, delete=True)
@@ -2477,7 +2561,7 @@ def main():
 
     s = sub.add_parser("profile-delete", help="WRITE: delete one profile version that no cluster uses "
                                              "(also: profile delete <ref>)")
-    s.add_argument("ref", help="profile name or uid")
+    s.add_argument("ref", help="full profile name or uid (no substring match)")
     s.add_argument("--version", help="profile version, when the name has several")
     proj_arg(s, write=True)
     write_args(s, delete=True)
