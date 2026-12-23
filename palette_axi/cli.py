@@ -1566,7 +1566,10 @@ def cmd_profile_create(a):
     if not dget(body, "spec").get("version"):
         die(f"{a.file}: spec.version is required (e.g. 1.0.0)", E_USAGE)
     variables = _profile_vars_from_body(body)
-    refuse_masked_variables(variables, f"Put the real default in {a.file} (a profile export masks it).")
+    # The POST carries both places a body can declare variables, not only the one the PUT uses.
+    sp = dget(body, "spec")
+    refuse_masked_variables([*(sp.get("variables") or []), *(dget(sp, "template").get("variables") or [])],
+                            f"Put the real default in {a.file} (a profile export masks it).")
     steps = [("POST", "/v1/clusterprofiles", None, body)]
     if variables:
         steps.append(("PUT", "/v1/clusterprofiles/<new-uid>/variables", None, {"variables": variables}))
@@ -1852,6 +1855,13 @@ def cmd_cluster_create(a):
                  f"palette-axi cluster {uid} --project {proj}", f"palette-axi events {uid} --project {proj}")
 
 
+def sensitive_names(profile_uid, key, proj):
+    """Names of the variables a profile declares sensitive. A name like `site_value`
+    does not say so, and a dry run would print what --var gave it."""
+    data = api("GET", f"/v1/clusterprofiles/{profile_uid}/variables", key, proj)
+    return {(v or {}).get("name") for v in data.get("variables") or [] if (v or {}).get("isSensitive")}
+
+
 def _profile_entry(uid, variables):
     e = {"uid": uid}
     if variables:
@@ -1873,8 +1883,10 @@ def cmd_cluster_profiles_attach(a):
     body = {"profiles": [_profile_entry(puid, variable_overrides(a))]}
     params = {"resolveNotification": "false"}
     if a.dry_run:
-        return emit_plan([("PATCH", f"/v1/spectroclusters/{uid}/profiles", params, body)], proj,
-                         set(parse_kv(a.var_env, "--var-env")))
+        secret_names = set(parse_kv(a.var_env, "--var-env"))
+        if "variables" in body["profiles"][0]:
+            secret_names |= sensitive_names(puid, key, proj)
+        return emit_plan([("PATCH", f"/v1/spectroclusters/{uid}/profiles", params, body)], proj, secret_names)
     api("PATCH", f"/v1/spectroclusters/{uid}/profiles", key, proj, params, json_body=body)
     emit_changed([{"action": f"attached profile {puid}", "kind": "cluster", "name": name, "uid": uid,
                    "project": proj}], f"palette-axi cluster {name} --project {proj} --profiles")
@@ -1929,6 +1941,8 @@ def cmd_cluster_profiles_swap(a):
         profiles.append(_profile_entry(to_uid, new_vars) if t == from_uid else {"uid": t})
     body = {"profiles": profiles}
     if a.dry_run:
+        if new_vars:
+            secret_names |= sensitive_names(to_uid, key, proj)
         emit(f"carried:{len(carried)} overridden:{len(overrides)} sensitiveReset:{len(masked)}")
         return emit_plan([("PUT", f"/v1/spectroclusters/{uid}/profiles", None, body)], proj, secret_names)
     api("PUT", f"/v1/spectroclusters/{uid}/profiles", key, proj, json_body=body)

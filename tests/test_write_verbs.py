@@ -166,6 +166,16 @@ class TestProfileCreate(Harness):
         self.assertIn("v", err)
         self.assertEqual(self.writes(), [])
 
+    def test_masked_default_in_the_template_is_refused_next_to_plain_variables(self):
+        self.body["spec"].setdefault("template", {})["variables"] = [
+            {"name": "tmplpw", "defaultValue": "********", "isSensitive": True}]
+        with open(self.file, "w") as f:
+            json.dump(self.body, f)
+        code, _, err = self.run_cli("profile", "create", "--file", self.file, "--project", "p")
+        self.assertEqual(code, cli.E_REFUSED)
+        self.assertIn("tmplpw", err)
+        self.assertEqual(self.writes(), [])
+
     def test_dry_run_sends_nothing_and_prints_the_plan(self):
         code, out, _ = self.run_cli("profile", "create", "--file", self.file, "--project", "p", "--dry-run")
         self.assertEqual(code, 0)
@@ -311,6 +321,8 @@ class TestProfileSwap(Harness):
             "metadata": {"name": "c1", "uid": CL, **ann()},
             "spec": {"clusterProfileTemplates": [{"uid": PR1}, {"uid": "693064bc882df8800821b0aa"}]}}
         self.routes[("PUT", f"/v1/spectroclusters/{CL}/profiles")] = {}
+        self.routes[("GET", f"/v1/clusterprofiles/{PR2}/variables")] = {"variables": [
+            {"name": "range", "isSensitive": False}, {"name": "site_value", "isSensitive": True}]}
 
     def vars(self, sensitive=False):
         self.routes[("GET", f"/v1/spectroclusters/{CL}/variables")] = [
@@ -375,6 +387,28 @@ class TestProfileSwap(Harness):
                                       "--var", "license=real-value-2", "--project", "p", "--dry-run")
         self.assertEqual(code, 0, err)
         self.assertNotIn("real-value-2", out)
+
+    def test_dry_run_hides_a_value_the_new_profile_declares_sensitive(self):
+        self.vars()
+        code, out, err = self.run_cli("cluster", "profiles", "swap", CL, "--from", PR1, "--to", PR2,
+                                      "--var", "site_value=real-value-3", "--project", "p", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("real-value-3", out)
+        self.assertIn("10.1.1.80-89", out)
+
+    def test_attach_dry_run_hides_a_value_the_profile_declares_sensitive(self):
+        self.routes[("PATCH", f"/v1/spectroclusters/{CL}/profiles")] = {}
+        argv = ["cluster", "profiles", "attach", CL, "--profile", PR2, "--project", "p",
+                "--var", "site_value=real-value-4", "--var", "range=10.9.9.0/24"]
+        code, out, err = self.run_cli(*argv, "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.writes(), [])
+        self.assertNotIn("real-value-4", out)
+        self.assertIn("10.9.9.0/24", out)
+        code, _, err = self.run_cli(*argv)
+        self.assertEqual(code, 0, err)
+        got = {v["name"]: v["value"] for v in self.writes()[0]["body"]["profiles"][0]["variables"]}
+        self.assertEqual(got["site_value"], "real-value-4")
 
     def test_bad_overrides_refused(self):
         self.vars(sensitive=True)
